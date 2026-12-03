@@ -906,6 +906,12 @@ async fn test_publication_after_enabling_sequence_preservation(
         let mut output = copy_sst(&region, input, 0).await;
         output.preserve_row_sequence = false;
         output.sequence = Some(max_sequence);
+        if mixed {
+            // This replacement covers both the preserved and the unproved input. The
+            // publication inventory cannot prove that every row kept its original number,
+            // so it must not inherit the preserved input's Original claim.
+            output.row_sequence_provenance = None;
+        }
         outputs.push(output);
     }
     let publish = || engine.publish_table_compaction(region_id, snapshot.clone(), outputs.clone());
