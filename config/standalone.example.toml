@@ -1223,30 +1223,25 @@ ttl = "90d"
 ## Default is true.
 enable_heap_profiling = true
 
-## The frontend-local cache of PromQL range-query chunks. It is disabled by default; enabling it does not change instant queries or expressions outside the window allowlist.
+## The frontend-local cache of PromQL range-query results. It is disabled by default; enabling it does not change instant queries or expressions outside the window allowlist.
 [promql_rollup_cache]
 ## Whether range queries may be served from the cache.
 enable = false
-## The total memory budget for cached chunks and their annotations.
+## The total memory budget for cached spans and their annotations.
 ## Defaults to 1/128 of the host or pod memory limit, with a minimum of 32MiB and a maximum of 8GiB.
 ## Uses 32MiB if memory detection is unavailable.
 ## @toml2docs:none-default="Auto"
 #+ max_bytes = "256MiB"
-## The target chunk duration. It is global while the step belongs to the query, so planning
-## aligns it down to a whole number of the query's steps, floored at 20 steps: any step is
-## cacheable, the chunk of one step is one fixed length, and a coarse step is never cut into
-## one-point chunks.
-chunk = "5m"
 ## Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.
 ## Default is `5m`: the cutoff is wall-clock relative, so points at or after `now - 5m` are read from storage directly, wherever the query window ends.
 tail = "5m"
 ## How often the background refresher probes an active source table's sequence and drops the
-## chunks whose input the new rows reach. It bounds how stale a served chunk can be: a write,
-## late or not, reaches a served chunk within one round.
+## spans whose input the new rows reach. It bounds how stale a served span can be: a write,
+## late or not, reaches a served span within one round.
 ## Default is `1s`.
 refresh_interval = "1s"
 ## The last-resort age backstop, not a freshness bound. The refresher proves a source table's
-## sequence once per `refresh_interval` and drops every chunk whose input the new rows reach;
+## sequence once per `refresh_interval` and drops every span whose input the new rows reach;
 ## this age only covers what that probe cannot describe (a truncate, a TTL or compaction
 ## removal, a DELETE mixed with a distant PUT, a renamed or reused physical table).
 ## Default is `1h`, which is enough for an in-memory cache whose entries die with the process.

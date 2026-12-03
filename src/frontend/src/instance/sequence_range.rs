@@ -336,10 +336,10 @@ impl Instance {
         let paired = paired_regions(table_id, physical_table_id, &route.region_routes)?;
 
         let lower = logical_lower(&paired, &cache.cursors(table));
-        // The grouping width is the cache's chunk target, not anything a query chose: the
-        // spans only have to be finer than the entries they invalidate, and one fixed width
-        // keeps the probe's plan stable and its cost independent of the delta.
-        let bucket_width = cache.config().chunk();
+        // The grouping width is a fixed bucket, not anything a query or a configuration
+        // chose: the spans only have to be finer than the entries they invalidate, and one
+        // fixed width keeps the probe's plan stable and its cost independent of the delta.
+        let bucket_width = PROBE_BUCKET_WIDTH;
         // The spans-carrying form of the probe, because a round has to tell an answer that
         // outgrew what it retains apart from one that found nothing.
         let (high, spans) = self
@@ -369,12 +369,19 @@ impl Instance {
 
 /// How many spans one round retains from a grouped answer.
 ///
-/// A delta of continuously dirty buckets answers one group per bucket, so at the default
-/// five-minute chunk target a cap of 256 spans is about 21 hours of continuously dirty
+/// A delta of continuously dirty buckets answers one group per bucket, so at the fixed
+/// five-minute bucket width a cap of 256 spans is about 21 hours of continuously dirty
 /// buckets. A delta that outgrows it is a bulk rewrite of most of the table rather than late
 /// writes, and evicting the table is cheaper than invalidating it span by span, so the cap is
 /// where the round stops bounding the delta and evicts instead.
 const MAX_RETAINED_SPANS: usize = 256;
+
+/// The width one group of the probe's delta spans covers.
+///
+/// One fixed width, independent of both the query and the configuration, keeps the probe's
+/// plan stable and its cost independent of how much changed: a wider group invalidates more,
+/// never less.
+const PROBE_BUCKET_WIDTH: Duration = Duration::from_secs(300);
 
 /// What one grouped answer proved about the timestamps of its delta.
 ///
@@ -423,8 +430,8 @@ impl Instance {
     /// sequence and scan-open high watermark. An error means the caller must bypass or
     /// fully evict, never advance a cursor from a partial proof.
     ///
-    /// The delta is grouped by `bucket_width` — a fixed width derived from the cache's chunk
-    /// target, never from a query — and every occupied group answers the extrema of its own
+    /// The delta is grouped by `bucket_width` — a fixed width, never a query's — and every
+    /// occupied group answers the extrema of its own
     /// rows, so two far-apart late writes become two spans instead of one hull over
     /// everything between them. The width only decides how much of the gap one span may
     /// cover: a wider group invalidates more, never less, and the origin is the UTC epoch, so
@@ -574,16 +581,14 @@ fn unavailable(reason: impl Into<String>) -> Error {
 /// invalidation finer, never wrong.
 fn probe_width_millis(bucket_width: Duration) -> Result<i64> {
     if bucket_width.is_zero() {
-        return Err(unavailable(
-            "the rollup chunk target is not a positive span",
-        ));
+        return Err(unavailable("the probe bucket width is not a positive span"));
     }
     let millis = bucket_width.as_millis();
     if millis == 0 {
         return Ok(1);
     }
     i64::try_from(millis)
-        .map_err(|_| unavailable("the rollup chunk target does not fit in milliseconds"))
+        .map_err(|_| unavailable("the probe bucket width does not fit in milliseconds"))
 }
 
 /// Folds the grouped aggregate's answer into the cursors and the timestamp spans it proved.

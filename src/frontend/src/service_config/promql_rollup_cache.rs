@@ -31,10 +31,10 @@ const MIN_DEFAULT_BYTES: ReadableSize = ReadableSize::mb(32);
 /// process-local query cache a share of it that nothing else can use.
 const MAX_DEFAULT_BYTES: ReadableSize = ReadableSize::gb(8);
 
-/// Controls the frontend-local cache of PromQL range-query chunks.
+/// Controls the frontend-local cache of PromQL range-query results.
 ///
 /// The cache is disabled by default. When enabled, a range query whose expression is in
-/// the window allowlist is cut into canonical chunks, and a chunk is reused while the
+/// the window allowlist stores the spans it executed, and a span is reused while the
 /// source table it reads has been proved by the background refresher.
 ///
 /// The refresher probes the sequence of every source table a request asked for once per
@@ -51,17 +51,12 @@ const MAX_DEFAULT_BYTES: ReadableSize = ReadableSize::gb(8);
 pub struct PromqlRollupCacheOptions {
     /// Whether range queries may be served from the cache.
     pub enable: bool,
-    /// The total memory budget for cached chunks and their annotations.
+    /// The total memory budget for cached spans and their annotations.
     ///
     /// It defaults to 1/128 of the host or pod memory limit, at least 32MiB and at
     /// most 8GiB, and to 32MiB when memory detection is unavailable. An explicit size
     /// (`max_bytes = "1GiB"`) is used as it is.
     pub max_bytes: ReadableSize,
-    /// The target chunk duration. It is global while the step belongs to the query,
-    /// so planning aligns it down to a whole number of the query's steps, at least
-    /// one: any step is cacheable, and the actual chunk stays fixed for that step.
-    #[serde(with = "humantime_serde")]
-    pub chunk: Duration,
     /// Output points this close to wall-clock now may still be receiving data,
     /// so they are executed directly and never cached. The default is 5 minutes:
     /// that recent window is always read from storage and never enters the cache.
@@ -92,7 +87,6 @@ impl Default for PromqlRollupCacheOptions {
         Self {
             enable: false,
             max_bytes: default_max_bytes(get_total_memory_readable()),
-            chunk: Duration::from_secs(300),
             tail: Duration::from_secs(300),
             refresh_interval: Duration::from_secs(1),
             max_age: Duration::from_secs(3_600),
@@ -115,7 +109,6 @@ impl PromqlRollupCacheOptions {
         PromqlRollupCacheConfig::new(
             self.max_bytes.0,
             self.tail,
-            self.chunk,
             self.refresh_interval,
             self.max_age,
         )
@@ -166,12 +159,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(options.config(), Err(ConfigError::Bytes));
-
-        let options = PromqlRollupCacheOptions {
-            chunk: Duration::ZERO,
-            ..Default::default()
-        };
-        assert_eq!(options.config(), Err(ConfigError::Chunk));
 
         let options = PromqlRollupCacheOptions {
             refresh_interval: Duration::ZERO,

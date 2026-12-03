@@ -3535,16 +3535,12 @@ mod tests {
         rows.iter().map(|batch| batch.num_rows()).sum()
     }
 
-    /// A range cache configured with a five-minute chunk target, with no tail, so a
-    /// request over whole chunks is cacheable in a test that runs at wall-clock time.
-    ///
-    /// The target is below the twenty-step floor of a one-minute query, so the chunk
-    /// these tests plan with is twenty minutes wide, not five.
+    /// A range cache with no tail, so a request over points older than the wall clock is
+    /// cacheable in a test that runs at wall-clock time.
     fn test_promql_rollup_cache() -> Arc<crate::promql_query_cache::PromqlRollupCache> {
         let config = crate::promql_query_cache::PromqlRollupCacheConfig::new(
             1 << 20,
             Duration::ZERO,
-            Duration::from_secs(300),
             Duration::from_secs(1),
             Duration::from_secs(3_600),
         )

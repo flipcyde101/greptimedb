@@ -459,7 +459,6 @@ impl FrontendBuilder {
                 })?;
                 info!(
                     max_bytes = config.max_bytes(),
-                    chunk = ?config.chunk(),
                     tail = ?config.tail(),
                     refresh_interval = ?config.refresh_interval(),
                     max_age = ?config.max_age(),

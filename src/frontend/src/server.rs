@@ -1085,8 +1085,8 @@ mod tests {
         use datatypes::arrow::datatypes::Schema as ArrowSchema;
 
         use crate::promql_query_cache::{
-            DirtySpan, Insert, PlanSchema, QueryIdentity, QueryRoute, SourceTable, TableProof,
-            TimeChunk, TimeChunkKey,
+            DirtySpan, Insert, PlanSchema, QueryIdentity, QueryRoute, SourceTable, SpanKey,
+            TableProof, TimeChunk,
         };
 
         let options = FrontendOptions {
@@ -1124,7 +1124,7 @@ mod tests {
             .promql_rollup_cache()
             .expect("enabling the cache installs one")
             .clone();
-        let key = TimeChunkKey::new(
+        let key = SpanKey::new(
             QueryIdentity {
                 tenant: "greptime".to_string(),
                 catalog: "greptime".to_string(),
@@ -1154,17 +1154,17 @@ mod tests {
             },
         );
         let admission = cache.admit(&table, std::time::Instant::now());
-        let fill = cache.begin_fill(&admission, key.chunk(), std::time::SystemTime::now());
-        assert_eq!(
-            Insert::Stored,
+        let fill = cache.begin_fill(&admission, key.span(), std::time::SystemTime::now());
+        assert!(matches!(
             cache.insert(
                 &fill,
                 &key,
                 &std::collections::BTreeMap::from([(1, 100)]),
                 Arc::new(RecordBatches::empty()),
                 Arc::default()
-            )
-        );
+            ),
+            Insert::Stored { .. }
+        ));
         assert_eq!(1, cache.entry_count());
 
         let plugins = Plugins::default();
