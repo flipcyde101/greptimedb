@@ -235,9 +235,8 @@ pub(crate) async fn standalone() -> Arc<dyn MockInstance> {
     Arc::new(instance)
 }
 
-/// Twenty-minute chunks at the tests' one-minute step, a ten-minute tail older
-/// than every fixed test point, and an hour-long age backstop so a filled chunk
-/// outlives the test.
+/// A ten-minute tail older than every fixed test point, and an hour-long age backstop, so a
+/// filled span outlives the test.
 ///
 /// `refresh_interval` only bounds how often a production refresher would run: the
 /// standalone test frontend never starts one (`Frontend::start` does, and these tests
@@ -247,7 +246,6 @@ pub(crate) fn rollup_cache_options() -> PromqlRollupCacheOptions {
     PromqlRollupCacheOptions {
         enable: true,
         max_bytes: ReadableSize::mb(256),
-        chunk: Duration::from_secs(1_200),
         tail: Duration::from_secs(600),
         refresh_interval: Duration::from_millis(50),
         max_age: Duration::from_secs(3_600),
@@ -294,7 +292,7 @@ pub(crate) struct PromRangeQuery<'a> {
     pub(crate) start: &'a str,
     pub(crate) end: &'a str,
     pub(crate) step: &'a str,
-    /// The lookback each point folds, stated explicitly because a chunk depends on
+    /// The lookback each point folds, stated explicitly because a stored span depends on
     /// the input history its first point reaches back to.
     pub(crate) lookback: &'a str,
     /// Ask the range endpoint to skip the rollup cache (`nocache=1`).

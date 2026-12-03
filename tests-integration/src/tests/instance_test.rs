@@ -57,9 +57,8 @@ use crate::tests::test_util::{
 
 /// One point per minute from 20 to 65 minutes past the epoch, in milliseconds.
 ///
-/// The window starts on a chunk bound because chunk bounds are canonical: a chunk
-/// is twenty steps, so its bounds are multiples of twenty minutes and a window
-/// that does not start on one holds no whole chunk.
+/// The window starts on a whole minute because it stands for a range query, and a span key is
+/// whatever span an execution covered, so no bound has to be aligned to anything.
 fn cache_ts_ms() -> Vec<i64> {
     (20..=65).map(|minute| minute * 60_000).collect()
 }
@@ -146,14 +145,13 @@ fn cache_range_query(query: &str) -> PromRangeQuery<'_> {
     PromRangeQuery::new(query, "1200", "3900", "60", "60")
 }
 
-/// A repeated range is served from memory, except the part inside the tail: the
-/// 20..39 minute points are one whole chunk, 40..43 the partial chunk that is never
-/// keyed as a whole one, and 44..65 the tail.
+/// A repeated range is served from memory, except the part inside the tail: the 20..43
+/// minute points are one stored span, and 44..65 are the tail.
 ///
 /// A row written after the fill separates the two paths, and a background round separates
-/// the two freshness models: until a round proves the write, the cached chunk keeps
-/// answering what it read — no request and no write tells it otherwise — and the round that
-/// does prove it drops that chunk, so the next request reports the new value. `max_age` is
+/// the two freshness models: until a round proves the write, the stored span keeps answering
+/// what it read — no request and no write tells it otherwise — and the round that does prove
+/// it drops that span, so the next request reports the new value. `max_age` is
 /// not what does that: an entry only reaches it when nothing else would ever replace it.
 #[tokio::test]
 async fn test_rollup_cache_hit_tail_bypass_and_late_write() {
@@ -177,11 +175,11 @@ async fn test_rollup_cache_hit_tail_bypass_and_late_write() {
     assert_eq!(
         0,
         cache.entry_count(),
-        "a table no round has proved keeps no chunk"
+        "a table no round has proved keeps no span"
     );
 
     // One round proves the table — its baseline — and the request after it is the real
-    // fill of the one whole chunk before the tail.
+    // fill of the one span before the tail.
     refresh_rollup_cache(&frontend).await;
     let filled = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), filled);
@@ -189,17 +187,17 @@ async fn test_rollup_cache_hit_tail_bypass_and_late_write() {
     assert_eq!(
         1,
         cache.entry_count(),
-        "the request filled the one whole chunk before the tail"
+        "the request filled the one span before the tail"
     );
 
-    // The same range again: the whole chunk is served from memory, and the spans
-    // outside it (the 40..43 minute edge and the 44..65 minute tail) are executed.
+    // The same range again: the stored span is served from memory and the 44..65 minute
+    // tail is executed.
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
-    assert_eq!(1, cache.hit_count(), "the repeat hit the one chunk");
+    assert_eq!(1, cache.hit_count(), "the repeat hit the one span");
     assert_eq!(1, cache.entry_count(), "a hit stores nothing new");
 
-    // Two rows move: one inside the cached chunk, one inside the tail.
+    // Two rows move: one inside the stored span, one inside the tail.
     write_cache_point(&frontend, "cache_hit", 30, 2.5).await;
     write_cache_point(&frontend, "cache_hit", 44, 2.5).await;
     assert!(
@@ -209,29 +207,25 @@ async fn test_rollup_cache_hit_tail_bypass_and_late_write() {
         "the write reached storage"
     );
 
-    // Before any round the chunk still answers what it read: freshness is what a round
-    // proves, not what a write announces, so the write into the chunk is invisible until
-    // the next round.
+    // Before any round the span still answers what it read: freshness is what a round
+    // proves, not what a write announces, so the write into the span is invisible until the
+    // next round.
     let before_round = promql_range_points(&app, &query).await;
     assert_eq!(
         cache_answer(1.0, &[(44, 2.5)]),
         before_round,
-        "the tail re-read storage, and the chunk answered what it read"
+        "the tail re-read storage, and the span answered what it read"
     );
-    assert_eq!(
-        2,
-        cache.hit_count(),
-        "the third request hit the chunk again"
-    );
+    assert_eq!(2, cache.hit_count(), "the third request hit the span again");
     assert_eq!(1, cache.entry_count(), "the tail filled nothing");
 
-    // The round that probes the table finds the row inside the chunk's span and drops that
-    // chunk; the next request reports both writes and refills what it read.
+    // The round that probes the table finds the row inside the span's dependency and drops
+    // that span; the next request reports both writes and refills what it read.
     refresh_rollup_cache(&frontend).await;
     assert_eq!(
         0,
         cache.entry_count(),
-        "the round dropped the chunk the write reaches"
+        "the round dropped the span the write reaches"
     );
     let after_round = promql_range_points(&app, &query).await;
     assert_eq!(
@@ -244,7 +238,7 @@ async fn test_rollup_cache_hit_tail_bypass_and_late_write() {
         cache.hit_count(),
         "that request found nothing to serve and hit nothing"
     );
-    assert_eq!(1, cache.entry_count(), "and refilled the chunk it read");
+    assert_eq!(1, cache.entry_count(), "and refilled the span it read");
 }
 
 /// The internal reset drops every entry, so the next request reads storage again;
@@ -262,34 +256,34 @@ async fn test_rollup_cache_reset_and_nocache() {
     let app = prometheus_http_app(&frontend);
     let query = cache_range_query("sum(cache_reset)");
 
-    // Two whole chunks cover 20..59 minutes, and the 60th minute starts a third
-    // one the request does not fill, so 60..65 are read directly.
-    let chunks = 2;
+    // The whole range is older than the wall clock, so the one span a request fills covers
+    // every point of it.
+    let spans = 1;
     let cold = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
     assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
     assert_eq!(
         0,
         cache.entry_count(),
-        "a table no round has proved keeps no chunk"
+        "a table no round has proved keeps no span"
     );
-    // One round proves the table, and the request after it fills both chunks.
+    // One round proves the table, and the request after it fills the span.
     refresh_rollup_cache(&frontend).await;
     let filled = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), filled, "the fill answers the same");
     assert_eq!(0, cache.hit_count(), "the request that filled hit nothing");
-    assert_eq!(chunks, cache.entry_count(), "and fills both chunks");
+    assert_eq!(spans, cache.entry_count(), "and fills the span");
 
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
     assert_eq!(
-        chunks,
+        spans,
         cache.hit_count(),
-        "the repeat is served from both chunks"
+        "the repeat is served from the span"
     );
-    assert_eq!(chunks, cache.entry_count(), "a hit stores nothing new");
+    assert_eq!(spans, cache.entry_count(), "a hit stores nothing new");
 
-    // Move a row of the cached chunk, so a request that reads storage can be told
+    // Move a row of the stored span, so a request that reads storage can be told
     // apart from one that answers from memory.
     write_cache_point(&frontend, "cache_reset", 30, 2.5).await;
 
@@ -302,11 +296,11 @@ async fn test_rollup_cache_reset_and_nocache() {
         "the request after the reset reports what storage holds now"
     );
     assert_eq!(
-        chunks,
+        spans,
         cache.hit_count(),
         "that request served nothing from memory"
     );
-    assert_eq!(chunks, cache.entry_count(), "and filled the chunks again");
+    assert_eq!(spans, cache.entry_count(), "and filled the span again");
 
     write_cache_point(&frontend, "cache_reset", 30, 3.5).await;
     let bypassed =
@@ -316,8 +310,12 @@ async fn test_rollup_cache_reset_and_nocache() {
         bypassed,
         "nocache=1 reads storage instead of the entry"
     );
-    assert_eq!(chunks, cache.hit_count(), "nocache=1 hit neither chunk");
-    assert_eq!(chunks, cache.entry_count(), "and left both chunks in place");
+    assert_eq!(
+        spans,
+        cache.hit_count(),
+        "nocache=1 served nothing from memory"
+    );
+    assert_eq!(spans, cache.entry_count(), "and left the span in place");
 
     let served = promql_range_points(&app, &query).await;
     assert_eq!(
@@ -326,9 +324,9 @@ async fn test_rollup_cache_reset_and_nocache() {
         "the entry outlived the bypassing request"
     );
     assert_eq!(
-        2 * chunks,
+        2 * spans,
         cache.hit_count(),
-        "the request after it hit both chunks"
+        "the request after it hit the span"
     );
 }
 
@@ -352,7 +350,7 @@ async fn test_sequence_range_probe_standalone(instance: Arc<dyn MockInstance>) {
     context.set_snapshot(region, u64::MAX);
     context.set_extension(FLOW_SINK_TABLE_ID, table_id.to_string());
     let context = Arc::new(context);
-    // The grouping width the frontend derives from the rollup cache's chunk target.
+    // The grouping width the probe groups its delta spans by.
     let chunk = Duration::from_secs(300);
     let (initial, spans) = frontend
         .probe_sequence_range(&name, &lower, chunk, &context)
@@ -449,7 +447,7 @@ fn bounds(spans: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
 /// An ordinary table, end to end.
 ///
 /// Every request asks `sum(cache_e2e)`: `sum` over a named selector is in the window
-/// allowlist, so the request is admitted and its chunks fill and hit. A bare selector
+/// allowlist, so the request is admitted and its spans fill and hit. A bare selector
 /// bypasses the cache by design (before admission, so it neither fills nor serves), which
 /// this test would otherwise measure instead of the cache.
 ///
@@ -501,14 +499,11 @@ async fn test_rollup_cache_end_to_end_overwrites() {
     let filled_answer = promql_range_points(&app, &query).await;
     assert_eq!(expected, filled_answer);
     let filled = cache.entry_count();
-    assert_eq!(
-        2, filled,
-        "the request filled the two whole chunks of the range"
-    );
+    assert_eq!(1, filled, "the request filled the one span of the range");
     assert_eq!(
         0,
         cache.hit_count(),
-        "the request that filled the chunks served none of them from memory"
+        "the request that filled the span served nothing from memory"
     );
 
     // The same request again is served from memory.
@@ -522,7 +517,7 @@ async fn test_rollup_cache_end_to_end_overwrites() {
     assert_eq!(
         filled,
         cache.hit_count(),
-        "the second request served each of the {filled} chunks from memory"
+        "the second request served each of the {filled} spans from memory"
     );
 
     // A round over a quiet table proves an unchanged delta, so it invalidates nothing.
@@ -537,7 +532,7 @@ async fn test_rollup_cache_end_to_end_overwrites() {
     assert_eq!(
         filled * 2,
         cache.hit_count(),
-        "the request after the quiet round served each of the {filled} chunks again"
+        "the request after the quiet round served each of the {filled} spans again"
     );
 
     // Overwrite the sample the request evaluates at 30:00, inside the first chunk. The round
@@ -567,7 +562,7 @@ async fn test_rollup_cache_end_to_end_overwrites() {
         "the request after the round found nothing resident to serve"
     );
 
-    // The refilled chunks are entries, not a bypass: repeating the request serves every chunk
+    // The refilled spans are entries, not a bypass: repeating the request serves every chunk
     // from memory and still answers the overwritten value.
     let repeated = promql_range_points(&app, &query).await;
     assert_eq!(
@@ -578,7 +573,7 @@ async fn test_rollup_cache_end_to_end_overwrites() {
     assert_eq!(
         before_overwrite + filled,
         cache.hit_count(),
-        "the repeat served each of the {filled} chunks from memory"
+        "the repeat served the {filled} span from memory"
     );
 
     // A schema change must not break the query. Whether the cache can still answer it under
@@ -588,7 +583,7 @@ async fn test_rollup_cache_end_to_end_overwrites() {
     // `note` is added and dropped again before the round: a PromQL aggregate folds every
     // field column of its input, so a lingering `note STRING` would make the cacheable
     // `sum(cache_e2e)` fold plan `sum(note)` and answer a plan error instead of numbers.
-    // Both ALTERs still move the table's schema version under the chunks filled above, so
+    // Both ALTERs still move the table's schema version under the spans filled above, so
     // the round has a schema change to prove before the request reads it.
     execute_sql(&frontend, "ALTER TABLE cache_e2e ADD COLUMN note STRING").await;
     execute_sql(&frontend, "ALTER TABLE cache_e2e DROP COLUMN note").await;
@@ -603,10 +598,10 @@ async fn test_rollup_cache_end_to_end_overwrites() {
 /// A schema-only ALTER, end to end: dropping and re-adding the value column changes what
 /// every stored row reads as, while no row's sequence moves.
 ///
-/// The round is the only thing that may drop the chunks the old schema filled, so a cache
+/// The round is the only thing that may drop the spans the old schema filled, so a cache
 /// that keys nothing but the source sequence would answer the dropped column's values
 /// forever. The answer after the round must be the new default, and the request after it must
-/// be a real hit of the refilled chunks rather than a second read.
+/// be a real hit of the refilled spans rather than a second read.
 #[tokio::test]
 async fn test_rollup_cache_schema_only_alter() {
     let instance = standalone_with_rollup_cache().await;
@@ -633,24 +628,21 @@ async fn test_rollup_cache_schema_only_alter() {
     let filled_answer = promql_range_points(&app, &query).await;
     assert_eq!(before, filled_answer);
     let filled = cache.entry_count();
-    assert_eq!(
-        2, filled,
-        "the request filled the two whole chunks of the range"
-    );
+    assert_eq!(1, filled, "the request filled the one span of the range");
     assert_eq!(
         0,
         cache.hit_count(),
-        "the request that filled the chunks served none of them from memory"
+        "the request that filled the span served nothing from memory"
     );
 
-    // The repeat is served from memory: the chunks the ALTER must not vouch for are resident.
+    // The repeat is served from memory: the span the ALTER must not vouch for is resident.
     let hit_answer = promql_range_points(&app, &query).await;
     assert_eq!(before, hit_answer);
     assert_eq!(filled, cache.entry_count(), "the repeat filled nothing new");
     assert_eq!(
         filled,
         cache.hit_count(),
-        "the repeat served each of the {filled} chunks from memory"
+        "the repeat served the {filled} span from memory"
     );
     let hits_before_alter = cache.hit_count();
 
@@ -664,12 +656,12 @@ async fn test_rollup_cache_schema_only_alter() {
     .await;
 
     // The round reads the table's metadata version, so it proves the new schema and drops the
-    // chunks the old one filled even though no sequence moved.
+    // spans the old one filled even though no sequence moved.
     refresh_rollup_cache(&frontend).await;
     assert_eq!(
         0,
         cache.entry_count(),
-        "the round dropped every chunk filled under the old schema"
+        "the round dropped the span filled under the old schema"
     );
 
     let after = cache_answer(0.0, &[]);
@@ -694,15 +686,15 @@ async fn test_rollup_cache_schema_only_alter() {
     assert_eq!(
         hits_before_alter,
         cache.hit_count(),
-        "no chunk filled under the dropped schema answered the request"
+        "no span filled under the dropped schema answered the request"
     );
     assert_eq!(
         filled,
         cache.entry_count(),
-        "the request refilled the chunks under the new schema"
+        "the request refilled the span under the new schema"
     );
 
-    // The refilled chunks are entries, not a bypass: the repeat is served from memory and
+    // The refilled spans are entries, not a bypass: the repeat is served from memory and
     // still answers the new default.
     let repeated = promql_range_points(&app, &query).await;
     assert_eq!(after, repeated, "the refilled answer is served again");
@@ -710,7 +702,7 @@ async fn test_rollup_cache_schema_only_alter() {
     assert_eq!(
         hits_before_alter + filled,
         cache.hit_count(),
-        "the repeat served each of the {filled} refilled chunks from memory"
+        "the repeat served the {filled} refilled span from memory"
     );
 }
 
@@ -721,7 +713,7 @@ async fn test_rollup_cache_schema_only_alter() {
 /// or serve.
 ///
 /// A logical table is read through the physical table underneath, so the round proves a table
-/// ID the scan does not name; and two logical tables of one physical table keep their chunks
+/// ID the scan does not name; and two logical tables of one physical table keep their spans
 /// apart, because each is filled and served under its own identity.
 #[tokio::test]
 async fn test_rollup_cache_metric_logical_table() {
@@ -787,14 +779,14 @@ async fn test_rollup_cache_metric_logical_table() {
     assert_eq!(expected, filled_answer);
     let filled = cache.entry_count();
     assert_eq!(
-        2, filled,
-        "the logical table filled the two whole chunks of the range"
+        1, filled,
+        "the logical table filled the one span of the range"
     );
     assert_eq!(0, cache.hit_count(), "the fill served nothing");
 
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(expected, warm);
-    assert_eq!(2, cache.hit_count(), "the repeat served both chunks");
+    assert_eq!(1, cache.hit_count(), "the repeat served the span");
 
     // The second logical table of the same physical table is another identity: what it fills
     // is keyed under its own name and id, and never answers the first one's requests. Its rows
@@ -824,7 +816,7 @@ async fn test_rollup_cache_metric_logical_table() {
     assert_eq!(
         0,
         cache.entry_count(),
-        "the round dropped the chunks of a table whose region moved under it"
+        "the round dropped the spans of a table whose region moved under it"
     );
 
     let hits_before_other_fill = cache.hit_count();
@@ -833,7 +825,7 @@ async fn test_rollup_cache_metric_logical_table() {
     assert_eq!(
         filled,
         cache.entry_count(),
-        "the second logical table filled its own two chunks"
+        "the second logical table filled its own two spans"
     );
     assert_eq!(
         hits_before_other_fill,
@@ -850,10 +842,10 @@ async fn test_rollup_cache_metric_logical_table() {
     assert_eq!(
         2 * filled,
         cache.entry_count(),
-        "the two logical tables hold their chunks apart"
+        "the two logical tables hold their spans apart"
     );
 
-    // Each table is served from its own chunks: the second one's request hits, and answers its
+    // Each table is served from its own spans: the second one's request hits, and answers its
     // own value, never the other's.
     let hits_before = cache.hit_count();
     let other_warm = promql_range_points(&app, &other_query).await;
@@ -861,17 +853,17 @@ async fn test_rollup_cache_metric_logical_table() {
     assert_eq!(
         hits_before + filled,
         cache.hit_count(),
-        "the second logical table served its own chunks from memory"
+        "the second logical table served its own spans from memory"
     );
 
     // A write through the first logical table moves the shared region again: the next round
-    // drops both tables' chunks, and each request refills its own.
+    // drops both tables' spans, and each request refills its own.
     write_cache_point(&frontend, "cache_metric_logical", 30, 9.0).await;
     refresh_rollup_cache(&frontend).await;
     assert_eq!(
         0,
         cache.entry_count(),
-        "the round dropped both tables' chunks of the moved region"
+        "the round dropped both tables' spans of the moved region"
     );
     let after_write = promql_range_points(&app, &query).await;
     assert_eq!(
@@ -882,7 +874,7 @@ async fn test_rollup_cache_metric_logical_table() {
     assert_eq!(
         filled,
         cache.entry_count(),
-        "the written table refilled its own chunks"
+        "the written table refilled its own spans"
     );
     let other_after_write = promql_range_points(&app, &other_query).await;
     assert_eq!(
@@ -892,7 +884,7 @@ async fn test_rollup_cache_metric_logical_table() {
     assert_eq!(
         2 * filled,
         cache.entry_count(),
-        "and refilled its own chunks beside the written table's"
+        "and refilled its own spans beside the written table's"
     );
 }
 
@@ -937,7 +929,7 @@ async fn test_rollup_cache_concurrent_writes_queries_and_refresh() {
 
     // Warm the cache before the race: a cold request admits the table (and fills nothing,
     // because no round has proved it yet), one round proves it, and the request after that
-    // really fills its two chunks.
+    // really fills its two spans.
     let cold = promql_range_points(&app, &query).await;
     assert_answer(&cold, Some(1.0));
     assert_eq!(
@@ -955,7 +947,7 @@ async fn test_rollup_cache_concurrent_writes_queries_and_refresh() {
     assert_answer(&initial, Some(1.0));
     assert!(
         cache.entry_count() > 0,
-        "the warm-up filled the two chunks: a cold fill is refused, only the request after the round fills"
+        "the warm-up filled the two spans: a cold fill is refused, only the request after the round fills"
     );
 
     let barrier = Arc::new(tokio::sync::Barrier::new(3));
@@ -1072,12 +1064,12 @@ async fn cache_free_frontend(
 ///
 /// What it establishes, in order:
 ///
-/// - the fill: one round proves the table, and one request fills the two chunks of the range;
+/// - the fill: one round proves the table, and one request fills the two spans of the range;
 /// - the stale read: after B's late write and before any round, A still answers the cached
 ///   value, which is what shows that no write-side invalidation exists to mask the probe;
 /// - the invalidation: exactly one A round drops the chunk the write reaches and keeps the
 ///   one it does not;
-/// - the refill: the next request answers the value B wrote and leaves both chunks resident.
+/// - the refill: the next request answers the value B wrote and leaves both spans resident.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rollup_cache_probe_across_frontends() {
     let cluster_name = format!("rollup_probe_{}", uuid::Uuid::new_v4());
@@ -1093,7 +1085,7 @@ async fn test_rollup_cache_probe_across_frontends() {
     a.stop_rollup_cache_refresher().await.unwrap();
 
     // One series of one-minute samples over 20..65 minutes, and a range query over the same
-    // window: two whole twenty-step chunks (20..40 and 40..60) plus the span that starts the
+    // window: two whole twenty-step spans (20..40 and 40..60) plus the span that starts the
     // next one.
     create_cache_table(&a, "cache_probe").await;
 
@@ -1112,7 +1104,7 @@ async fn test_rollup_cache_probe_across_frontends() {
     assert_eq!(
         0,
         cache.entry_count(),
-        "a table no round has proved keeps no chunk"
+        "a table no round has proved keeps no span"
     );
     assert_eq!(0, cache.hit_count(), "the cold request hit nothing");
 
@@ -1132,14 +1124,11 @@ async fn test_rollup_cache_probe_across_frontends() {
         "the request after the round answers the same numbers"
     );
     let filled = cache.entry_count();
-    assert_eq!(
-        2, filled,
-        "the request filled the two whole chunks of the range"
-    );
+    assert_eq!(1, filled, "the request filled the one span of the range");
     assert_eq!(
         0,
         cache.hit_count(),
-        "the request that filled the chunks served none of them from memory"
+        "the request that filled the span served nothing from memory"
     );
 
     // The late write through the other frontend: 30:00, inside the first chunk. A is told
@@ -1156,7 +1145,7 @@ async fn test_rollup_cache_probe_across_frontends() {
     let hits_after_stale = cache.hit_count();
     assert_eq!(
         filled, hits_after_stale,
-        "both chunks answered from memory while the region held the new row"
+        "both spans answered from memory while the region held the new row"
     );
 
     // Exactly one A round, the production one invoked directly instead of waited for.
@@ -1193,7 +1182,7 @@ async fn test_rollup_cache_probe_across_frontends() {
     assert_eq!(
         hits_after_stale + filled,
         cache.hit_count(),
-        "the repeat served each of the {filled} chunks from memory"
+        "the repeat served the {filled} span from memory"
     );
 }
 

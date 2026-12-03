@@ -193,8 +193,6 @@ pub(super) struct PromqlRollupCacheConfig {
     #[serde(default)]
     pub(super) max_bytes: Option<String>,
     #[serde(default)]
-    pub(super) chunk: Option<String>,
-    #[serde(default)]
     pub(super) tail: Option<String>,
     #[serde(default)]
     pub(super) ttl: Option<String>,
@@ -553,14 +551,13 @@ metric = "metric"
 
 [scenario.remote_write.prom_store.candidate_promql_rollup_cache]
 max_bytes = "256MB"
-chunk = "1m"
 tail = "0s"
 ttl = "1h"
 "#,
         )
         .unwrap();
         assert_eq!(
-            json!({"max_bytes": "256MB", "chunk": "1m", "tail": "0s", "ttl": "1h"}),
+            json!({"max_bytes": "256MB", "tail": "0s", "ttl": "1h"}),
             plan_cache_json(&case)
         );
 
