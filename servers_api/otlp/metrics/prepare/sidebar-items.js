@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["conflicting_points","number_point_omits_value","prepare_metrics","scalar_attribute_names"],"struct":["MetricWriter","PreparedMetrics","PreparedPoint"]};

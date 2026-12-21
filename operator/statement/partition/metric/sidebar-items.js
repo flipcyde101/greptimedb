@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["PHYSICAL_TABLE_REQUIRED"],"fn":["catalog_columns","expand","hash_partitions","is_physical_metric","matching_count","restore_shorthand","validate_create_like","validate_logical_create"],"struct":["MetricPartitions"]};
